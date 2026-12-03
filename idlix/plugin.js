@@ -38,6 +38,81 @@
         } catch (e) { console.error('Idlix: gagal parse JSON:', e.message); return null; }
     }
 
+    function fail(code, message) {
+        return { success: false, errorCode: code, message: message, error: message };
+    }
+
+    function pluginError(code, message) {
+        var err = new Error(message);
+        err.errorCode = code;
+        return err;
+    }
+
+    function describeResponse(res) {
+        var body = getBody(res);
+        if (body && body.length > 300) body = body.substring(0, 300) + '…';
+        if (!body) body = 'HTTP ' + (res && res.status ? res.status : 'error');
+        return body;
+    }
+
+    function toMs(value) {
+        if (value == null) return 0;
+        if (typeof value === 'number') return value;
+        var numeric = Number(value);
+        if (!isNaN(numeric)) return numeric;
+        var parsed = Date.parse(value);
+        return isNaN(parsed) ? 0 : parsed;
+    }
+
+    function absUrl(value) {
+        if (!value) return '';
+        var s = String(value).trim();
+        if (/^https?:\/\//i.test(s)) return s;
+        if (s.startsWith('//')) return 'https:' + s;
+        if (s.startsWith('/')) return BASE + s;
+        return BASE + '/' + s;
+    }
+
+    function apiUrl(value) {
+        if (!value) return BASE + '/api';
+        var s = String(value).trim();
+        if (s.startsWith('http')) return s;
+        if (s.startsWith('/api/')) return BASE + s;
+        if (s.startsWith('/')) return BASE + '/api' + s;
+        return BASE + '/api/' + s;
+    }
+
+    function magicProxy(url, hdrs) {
+        return 'MAGIC_PROXY_v2' + btoa(JSON.stringify({ url: url, headers: hdrs }));
+    }
+
+    function sleep(ms) {
+        return new Promise(function (resolve) { setTimeout(resolve, ms); });
+    }
+
+    function readCookies(res) {
+        var jar = {};
+        if (!res || !res.headers) return jar;
+        var raw = res.headers['set-cookie'] || res.headers['Set-Cookie'];
+        var list = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+        list.forEach(function (line) {
+            var pair = String(line).split(';')[0].trim();
+            var eq = pair.indexOf('=');
+            if (eq > 0) jar[pair.substring(0, eq)] = pair.substring(eq + 1);
+        });
+        return jar;
+    }
+
+    function mergeCookies(jar, extra) {
+        var k;
+        for (k in extra) jar[k] = extra[k];
+        return jar;
+    }
+
+    function cookieHeader(jar) {
+        return Object.keys(jar).map(function (k) { return k + '=' + jar[k]; }).join('; ');
+    }
+
     function tmdbImg(path, size) {
         if (!path) return '';
         return path.startsWith('http') ? path : size + path;
@@ -80,7 +155,7 @@
     async function getHome(cb) {
         try {
             var json = parseJSON(await http_get(BASE + '/api/homepage', JSON_HDR));
-            if (!json) return cb({ success: false, error: 'Failed to load homepage.' });
+            if (!json) return cb(fail('HOME_FAILED', 'Gagal memuat beranda Idlix.'));
 
             var data = {};
             var sections = [].concat(json.above || [], json.below || []);
@@ -101,9 +176,9 @@
                 if (items.length) data[title] = items;
             });
 
-            if (!Object.keys(data).length) return cb({ success: false, error: 'No data from API.' });
+            if (!Object.keys(data).length) return cb(fail('HOME_EMPTY', 'Beranda Idlix tidak mengembalikan data.'));
             cb({ success: true, data: data });
-        } catch (e) { cb({ success: false, error: String(e) }); }
+        } catch (e) { cb(fail('HOME_ERROR', String(e && e.message ? e.message : e))); }
     }
 
     // ─── search ───────────────────────────────────────────────────────────────
@@ -116,7 +191,7 @@
             ));
             var items = (json && json.results ? json.results : []).map(flatItemToMultimedia);
             cb({ success: true, data: items });
-        } catch (e) { cb({ success: false, error: String(e) }); }
+        } catch (e) { cb(fail('SEARCH_ERROR', String(e && e.message ? e.message : e))); }
     }
 
     // ─── load ─────────────────────────────────────────────────────────────────
@@ -124,7 +199,7 @@
     async function load(url, cb) {
         try {
             var data = parseJSON(await http_get(url, JSON_HDR));
-            if (!data) return cb({ success: false, error: 'Invalid API response.' });
+            if (!data) return cb(fail('LOAD_FAILED', 'Respons detail Idlix tidak valid.'));
 
             var title    = data.title || 'Unknown';
             var poster   = tmdbImg(data.posterPath, TMDB_IMG_W500);
@@ -166,7 +241,7 @@
                         syncData: Object.keys(syncData).length ? syncData : undefined,
                         episodes: [new Episode({
                             name:    title,
-                            url:     JSON.stringify({ id: data.id, type: 'movie' }),
+                            url:     JSON.stringify({ id: data.id, type: 'movie', pageUrl: BASE + '/movie/' + data.slug }),
                             season:  1,
                             episode: 1,
                             posterUrl: poster,
@@ -180,7 +255,7 @@
                 function mapEpisode(ep, seasonNum) {
                     return new Episode({
                         name:        ep.name || ('Episode ' + ep.episodeNumber),
-                        url:         JSON.stringify({ id: ep.id, type: 'episode' }),
+                        url:         JSON.stringify({ id: ep.id, type: 'episode', pageUrl: BASE + '/series/' + data.slug }),
                         season:      seasonNum,
                         episode:     ep.episodeNumber || 1,
                         description: ep.overview || '',
@@ -234,76 +309,150 @@
                     })
                 });
             }
-        } catch (e) { cb({ success: false, error: String(e) }); }
+        } catch (e) { cb(fail('LOAD_ERROR', String(e && e.message ? e.message : e))); }
     }
 
     // ─── loadStreams ───────────────────────────────────────────────────────────
 
+    var MAX_ATTEMPTS = 2;
+    var STREAM_HEADERS = { Referer: CDN_REFERER, Origin: BASE, 'User-Agent': UA };
+
+    async function fetchPlayInfo(contentType, contentId, jar, hdrs) {
+        var res = await http_get(BASE + '/api/watch/play-info/' + contentType + '/' + contentId, hdrs);
+        mergeCookies(jar, readCookies(res));
+        var info = parseJSON(res);
+        if (!info || !info.gateToken) {
+            throw pluginError('PLAY_INFO_FAILED', 'Gagal mendapatkan gate token: ' + describeResponse(res));
+        }
+        return info;
+    }
+
+    async function claimSession(gateToken, verificationToken, jar) {
+        var claimHeaders = headers({ 'Content-Type': 'application/json' });
+        var cookie = cookieHeader(jar);
+        if (cookie) claimHeaders['Cookie'] = cookie;
+
+        var body = { gateToken: gateToken };
+        if (verificationToken) body.verificationToken = verificationToken;
+
+        var res = await http_post(BASE + '/api/watch/session/claim', claimHeaders, JSON.stringify(body));
+        mergeCookies(jar, readCookies(res));
+        return { res: res, data: parseJSON(res) };
+    }
+
+    async function solveVerification(info, pageUrl) {
+        var verification = info.verification || {};
+        if (!verification.siteKey) return null;
+        if (typeof solveCaptcha !== 'function') {
+            throw pluginError('CAPTCHA_UNAVAILABLE', 'Verifikasi Turnstile dibutuhkan tetapi solveCaptcha tidak tersedia.');
+        }
+        var token;
+        try {
+            token = await solveCaptcha(verification.siteKey, pageUrl);
+        } catch (e) {
+            throw pluginError('CAPTCHA_FAILED', 'Verifikasi Turnstile gagal: ' + String(e && e.message ? e.message : e));
+        }
+        if (!token) throw pluginError('CAPTCHA_FAILED', 'Verifikasi Turnstile tidak menghasilkan token.');
+        return token;
+    }
+
+    async function openSession(contentType, contentId, pageUrl, jar) {
+        var hdrs = headers({ 'Content-Type': 'application/json' });
+        var info = await fetchPlayInfo(contentType, contentId, jar, hdrs);
+
+        var waitMs = Math.max(0, toMs(info.unlockAt) - toMs(info.serverNow || Date.now()));
+        if (waitMs > 0) await sleep(waitMs + 500);
+
+        var token = await solveVerification(info, pageUrl);
+
+        var last = null;
+        for (var attempt = 0; attempt < 2; attempt++) {
+            last = await claimSession(info.gateToken, token, jar);
+            if (last.data && last.data.claim) return { claim: last.data, info: info };
+            if (attempt === 0) await sleep(1200);
+        }
+        throw pluginError('VERIFICATION_REJECTED',
+            'Server menolak verifikasi pemutaran: ' + describeResponse(last && last.res));
+    }
+
     async function loadStreams(url, cb) {
         try {
-            var parsed = JSON.parse(url);
-            var contentId   = parsed.id;
-            var contentType = parsed.type;
-            if (!contentId) return cb({ success: false, error: 'Missing content ID.' });
+            var parsed;
+            try { parsed = JSON.parse(url); } catch (e) { parsed = null; }
+            if (!parsed || !parsed.id) return cb(fail('INVALID_EPISODE', 'URL episode Idlix tidak valid.'));
 
-            var hdrs = headers({ 'Content-Type': 'application/json' });
+            var contentType = parsed.type === 'episode' ? 'episode' : 'movie';
+            var pageUrl = parsed.pageUrl || (BASE + '/');
+            var jar = {};
 
-            // Step 1: get gate token
-            var playRes  = await http_get(BASE + '/api/watch/play-info/' + contentType + '/' + contentId, hdrs);
-            var playInfo = parseJSON(playRes);
-            if (!playInfo || !playInfo.gateToken) return cb({ success: false, error: 'Failed to get gate token.' });
-
-            // Extract did cookie
-            var didCookie = '';
-            var setCookie = playRes.headers && playRes.headers['set-cookie'];
-            var m = null;
-            if (Array.isArray(setCookie) && setCookie.length) {
-                var last = setCookie[setCookie.length - 1];
-                m = last.match(/did=([a-f0-9]+)/);
-                if (m) didCookie = 'did=' + m[1];
-            } else if (typeof setCookie === 'string') {
-                m = setCookie.match(/did=([a-f0-9]+)/);
-                if (m) didCookie = 'did=' + m[1];
+            var opened = null;
+            var lastErr = null;
+            for (var attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                try {
+                    opened = await openSession(contentType, parsed.id, pageUrl, jar);
+                    break;
+                } catch (e) {
+                    lastErr = e;
+                    if (attempt < MAX_ATTEMPTS) {
+                        console.error('Idlix: verifikasi percobaan ' + attempt + ' gagal (' +
+                            (e && e.errorCode ? e.errorCode : 'ERROR') + '). Mengulang dengan verifikasi baru.');
+                    }
+                }
+            }
+            if (!opened) {
+                return cb(fail(
+                    (lastErr && lastErr.errorCode) || 'CLAIM_FAILED',
+                    (lastErr && lastErr.message) || 'Gagal membuat sesi pemutaran Idlix.'
+                ));
             }
 
-            // Step 2: wait for unlock
-            var waitMs = Math.max(0, (playInfo.unlockAt || 0) - (playInfo.serverNow || Date.now()));
-            if (waitMs > 0) await new Promise(function (r) { setTimeout(r, waitMs + 500); });
+            var claim = opened.claim;
+            var info = opened.info;
 
-            // Step 3: claim session (with cookie)
-            var claimHeaders = headers({ 'Content-Type': 'application/json' });
-            if (didCookie) claimHeaders['Cookie'] = didCookie;
-            var claimRaw = await http_post(BASE + '/api/watch/session/claim', claimHeaders, JSON.stringify({ gateToken: playInfo.gateToken }));
-            var claimRes = parseJSON(claimRaw);
-            if (!claimRes || !claimRes.claim) return cb({ success: false, error: 'claim failed: ' + JSON.stringify(claimRes) });
+            var redeemHeaders = headers({ 'Content-Type': 'application/json' });
+            var cookie = cookieHeader(jar);
+            if (cookie) redeemHeaders['Cookie'] = cookie;
 
-            // Step 4: redeem
-            var redeemRaw = await http_post(claimRes.redeemUrl, hdrs, JSON.stringify({ claim: claimRes.claim }));
-            var redeemRes = parseJSON(redeemRaw);
-            if (!redeemRes || !redeemRes.url) return cb({ success: false, error: 'redeem failed: ' + JSON.stringify(redeemRes) });
+            var redeemRes = await http_post(
+                apiUrl(claim.redeemUrl || '/watch/session/redeem'),
+                redeemHeaders,
+                JSON.stringify({ claim: claim.claim, mode: 'browser' })
+            );
+            var redeem = parseJSON(redeemRes);
+            if (!redeem || !redeem.url) {
+                return cb(fail('REDEEM_FAILED', 'Gagal membuka stream Idlix: ' + describeResponse(redeemRes)));
+            }
 
-            var subtitles = (redeemRes.subtitles || []).map(function (s) {
-                return { url: s.path, label: s.label, lang: s.lang || 'und' };
-            });
+            var subtitles = (redeem.subtitles || []).map(function (s) {
+                var subUrl = absUrl(s.path || s.url);
+                if (!subUrl) return null;
+                return {
+                    url: magicProxy(subUrl, STREAM_HEADERS),
+                    label: s.label || s.lang || 'Subtitle',
+                    lang: s.lang || 'und'
+                };
+            }).filter(function (s) { return !!s; });
 
-            var quality = playInfo.maxHeight ? playInfo.maxHeight + 'p' : 'Auto';
+            var quality = info.maxHeight ? String(info.maxHeight) + 'p' : 'Auto';
             cb({
                 success: true,
                 data: [new StreamResult({
-                    url:       redeemRes.url,
+                    url:       magicProxy(redeem.url, STREAM_HEADERS),
                     quality:   quality,
                     source:    'Idlix',
-                    headers:   { Referer: CDN_REFERER, Origin: BASE, 'User-Agent': UA },
+                    headers:   STREAM_HEADERS,
                     subtitles: subtitles.length ? subtitles : undefined
                 })]
             });
-        } catch (e) { cb({ success: false, error: String(e) }); }
+        } catch (e) {
+            cb(fail('STREAM_ERROR', String(e && e.message ? e.message : e)));
+        }
     }
 
     // ─── Expose ───────────────────────────────────────────────────────────────
-    globalThis.getHome    = getHome;
-    globalThis.search     = search;
-    globalThis.load       = load;
+    globalThis.getHome = getHome;
+    globalThis.search = search;
+    globalThis.load = load;
     globalThis.loadStreams = loadStreams;
 
 })();

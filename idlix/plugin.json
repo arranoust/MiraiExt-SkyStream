@@ -1,8 +1,8 @@
 {
   "packageName": "com.arranoust.idlix",
   "name": "Idlix",
-  "version": 2,
-  "baseUrl": "https://z2.idlixku.com",
+  "version": 3,
+  "baseUrl": "https://z3.idlixku.com",
   "description": "Idlix - Nonton Film & Series Subtitle Indonesia",
   "authors": [
     "arranoust"
