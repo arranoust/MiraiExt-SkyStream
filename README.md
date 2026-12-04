@@ -50,12 +50,18 @@ https://raw.githubusercontent.com/arranoust/MiraiExt-SkyStream/main/repo.json
 | Extension | Region | Content Type |
 | :--- | :--- | :--- |
 | **AniZone** | EN | Anime |
-| **Idlix** | ID | Movies & Series |
 | **LayarKaca** | ID | Movies & Series |
 | **Moviebox** | ID | Movies & Series |
 | **OtakuDesu** | ID | Anime |
 | **Samehadaku** | ID | Anime |
 | **Torrentio** | Global | Torrents |
+
+> **Idlix is no longer bundled here.** Idlix now requires a Cloudflare Turnstile
+> token with `action: "play"`, which a JS plugin cannot produce. Use the
+> CloudStream extension instead: **Settings → CloudStream Extensions →
+> Add Repository**, paste
+> `https://raw.githubusercontent.com/rigaz29/cloudstream-sub-indo/builds/repo.json`,
+> then install **Idlix**.
 </details>
 
 > [!WARNING]
